@@ -167,26 +167,28 @@ return s ? s.src : '';
 def turnstile_api_ready(sb) -> bool:
     return bool(js(sb, TURNSTILE_API_READY_JS, False))
 
-def wait_turnstile_api(sb, timeout=30) -> bool:
-    """等页面自带的 api.js 把 window.turnstile 装上"""
-    deadline = time.time() + timeout
+def wait_turnstile_api(sb, timeout=90) -> bool:
+    """等页面自带的 api.js 把 window.turnstile 装上(曾实测要 40s+, 带进度日志)"""
+    start = time.time()
+    deadline = start + timeout
+    last_log = 0.0
     while time.time() < deadline:
         if turnstile_api_ready(sb):
+            print(f"✅ window.turnstile 已就绪(等待 {int(time.time() - start)}s)")
             return True
+        waited = time.time() - start
+        if waited - last_log >= 5:
+            last_log = waited
+            src = str(js(sb, TURNSTILE_API_SCRIPT_JS, "") or "未找到")[:90]
+            print(f"⏳ 等待 window.turnstile... {int(waited)}s (api.js 标签: {src})")
         time.sleep(1)
     src = js(sb, TURNSTILE_API_SCRIPT_JS, "") or "未找到"
     print(f"❌ {timeout} 秒内 window.turnstile 仍未就绪 (api.js 标签: {src})")
     return False
 
-def turnstile_widget_text(sb, max_nodes=4000) -> str:
-    """Turnstile 的 widget 挂在 closed shadow root 里, querySelectorAll 看不到;
-    只有走 CDP 的 DOM.getDocument(pierce=True) 才读得到它的文案
-    (Verifying / Stuck? / 勾选状态), 用来判断到底是卡住还是在等人点。"""
-    try:
-        doc = sb.driver.execute_cdp_cmd("DOM.getDocument", {"depth": -1, "pierce": True})
-    except Exception as e:
-        return f"<CDP 读取失败: {type(e).__name__}: {e}>"
-    parts, stack, seen = [], [doc.get("root") or {}], 0
+def _collect_cdp_text(root, parts, max_nodes=4000):
+    """沿 children/shadowRoots/contentDocument 遍历 CDP 节点收集文本"""
+    stack, seen = [root], 0
     while stack and seen < max_nodes:
         node = stack.pop()
         seen += 1
@@ -202,6 +204,46 @@ def turnstile_widget_text(sb, max_nodes=4000) -> str:
                 stack.append(val)
         if isinstance(node.get("contentDocument"), dict):
             stack.append(node["contentDocument"])
+    return seen
+
+def turnstile_widget_text(sb, max_nodes=4000) -> str:
+    """读取 Turnstile widget 内的文案(Verifying / Verification failed / 勾选状态)。
+    优先按 CDP frame tree 找到 challenges.cloudflare.com 的 iframe, 在它的上下文里取 innerText;
+    取不到再退回整页 DOM.getDocument(pierce=True) 的文本节点。"""
+    frames = []
+    try:
+        tree = sb.driver.execute_cdp_cmd("Page.getFrameTree", {})
+        def _walk(node):
+            fr = node.get("frame") or {}
+            url = fr.get("url") or ""
+            if "challenges.cloudflare.com" in url or "challenge-platform" in url:
+                frames.append((fr.get("id"), url))
+            for c in (node.get("childFrames") or []):
+                _walk(c)
+        _walk(tree.get("frameTree") or {})
+    except Exception:
+        frames = []
+    texts = []
+    for fid, url in frames[:3]:
+        try:
+            ctx = sb.driver.execute_cdp_cmd("Page.createIsolatedWorld",
+                {"frameId": fid, "worldName": "dsh_diag", "grantUniveralAccess": True})
+            res = sb.driver.execute_cdp_cmd("Runtime.evaluate",
+                {"contextId": ctx.get("executionContextId"),
+                 "expression": "(document.body ? document.body.innerText : '')",
+                 "returnByValue": True})
+            val = re.sub(r"\s+", " ", str((res.get("result") or {}).get("value") or "")).strip()
+            texts.append(val[:200])
+        except Exception as e:
+            texts.append(f"<frame读取失败: {type(e).__name__}: {str(e)[:60]}>")
+    if texts:
+        return " | ".join(texts)[:600]
+    try:
+        doc = sb.driver.execute_cdp_cmd("DOM.getDocument", {"depth": -1, "pierce": True})
+    except Exception as e:
+        return f"<CDP 读取失败: {type(e).__name__}: {e}>"
+    parts = []
+    _collect_cdp_text(doc.get("root") or {}, parts, max_nodes)
     return re.sub(r"\s+", " ", " ".join(parts))[:600]
 
 # 页面里 cloudflare 相关资源的加载结果, 用判断是"脚本没下来"还是"脚本下来但验证不过"
@@ -224,6 +266,132 @@ return out.join('\\n');
 
 def resource_diag(sb) -> str:
     return str(js(sb, RESOURCE_DIAG_JS, "") or "").replace("\n", " | ")[:600]
+
+# ---------- 登录页网络/脚本诊断 ----------
+DIAG_HOOK_JS = """
+(function () {
+    if (window.__dshDiag) return;
+    window.__dshDiag = { errors: [], rejects: [], console: [] };
+    window.addEventListener('error', function (e) {
+        try {
+            var t = e.target;
+            if (t && t !== window && (t.src || t.href)) {
+                window.__dshDiag.errors.push('resource-error ' + (t.tagName || '') + ' ' + (t.src || t.href) + ' @' + Math.round(performance.now()) + 'ms');
+            } else {
+                window.__dshDiag.errors.push('js-error ' + (e.message || '') + ' @' + (e.filename || '').slice(0, 100) + ':' + (e.lineno || 0));
+            }
+        } catch (_) {}
+    }, true);
+    window.addEventListener('unhandledrejection', function (e) {
+        try { window.__dshDiag.rejects.push(String(e.reason).slice(0, 200)); } catch (_) {}
+    });
+    ['error', 'warn'].forEach(function (k) {
+        var orig = console[k];
+        if (orig) console[k] = function () {
+            try { window.__dshDiag.console.push(k + ': ' + Array.prototype.slice.call(arguments).map(String).join(' ').slice(0, 200)); } catch (_) {}
+            return orig.apply(this, arguments);
+        };
+    });
+})();
+"""
+
+def install_login_diag_hooks(sb):
+    """页面导航前挂 error/console 钩子, 记录脚本加载失败与前端报错(诊断用)"""
+    try:
+        sb.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": DIAG_HOOK_JS})
+        print("🧪 已安装登录页诊断钩子(error/console/unhandledrejection)")
+    except Exception as e:
+        print(f"⚠️ 安装诊断钩子失败: {type(e).__name__}: {e}")
+
+LOGIN_NET_DIAG_JS = """
+var out = {};
+try {
+    out.url = location.href;
+    out.readyState = document.readyState;
+    out.turnstileType = typeof window.turnstile;
+    out.hasRender = !!(window.turnstile && window.turnstile.render);
+    var scriptInfo = [];
+    for (var i = 0; i < document.scripts.length; i++) {
+        var s = document.scripts[i];
+        var src = s.src || '';
+        if (src.indexOf('challenges.cloudflare.com') >= 0 || src.indexOf('googletagmanager') >= 0) {
+            scriptInfo.push(src.slice(0, 110) + ' (async=' + s.async + ',defer=' + s.defer + ')');
+        }
+    }
+    out.apiScripts = scriptInfo.join(' ; ') || '无';
+    out.scriptsTotal = document.scripts.length;
+    var res = [];
+    var rs = performance.getEntriesByType('resource') || [];
+    for (var j = 0; j < rs.length; j++) {
+        var u = rs[j].name || '';
+        if (u.indexOf('challenges.cloudflare.com') < 0 && u.indexOf('cloudflareinsights') < 0 && u.indexOf('googletagmanager') < 0) continue;
+        res.push((rs[j].initiatorType || '?') + ' ' + Math.round(rs[j].duration) + 'ms ' + (rs[j].transferSize || 0) + 'B ' + u.slice(0, 100));
+    }
+    out.resources = res;
+    out.resTotal = rs.length;
+    var d = window.__dshDiag || {};
+    out.errors = (d.errors || []).slice(-8);
+    out.rejects = (d.rejects || []).slice(-4);
+    out.console = (d.console || []).slice(-8);
+} catch (e) { out.error = String(e); }
+return JSON.stringify(out);
+"""
+
+PAGE_FETCH_API_JS = """
+var done = arguments[arguments.length - 1];
+var t0 = performance.now();
+var timer = setTimeout(function () { done('timeout(>10s)'); }, 10000);
+try {
+    fetch('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit', {mode: 'no-cors', cache: 'no-store', credentials: 'omit'})
+        .then(function (r) { clearTimeout(timer); done('ok type=' + r.type + ' in ' + Math.round(performance.now() - t0) + 'ms'); })
+        .catch(function (e) { clearTimeout(timer); done('FAIL ' + e + ' after ' + Math.round(performance.now() - t0) + 'ms'); });
+} catch (e) { clearTimeout(timer); done('EXC ' + e); }
+"""
+
+def _frame_urls(sb):
+    """列出页面内所有 frame 的 URL(判断 challenge iframe 是否挂载)"""
+    try:
+        tree = sb.driver.execute_cdp_cmd("Page.getFrameTree", {})
+    except Exception as e:
+        return f"<frame 读取失败: {type(e).__name__}: {e}>"
+    urls = []
+    def _walk(node):
+        fr = node.get("frame") or {}
+        urls.append((fr.get("url") or "")[:110])
+        for c in (node.get("childFrames") or []):
+            _walk(c)
+    _walk(tree.get("frameTree") or {})
+    return " | ".join(urls) if urls else "无"
+
+def page_fetch_api_probe(sb):
+    """在页面上下文里 fetch 一次 api.js, 看浏览器本身到 challenges.cloudflare.com 通不通、多慢"""
+    try:
+        sb.driver.set_script_timeout(15)
+        r = sb.driver.execute_async_script(PAGE_FETCH_API_JS)
+        print(f"🧪 浏览器内 fetch api.js: {r}")
+    except Exception as e:
+        print(f"⚠️ 浏览器内 fetch api.js 探测失败: {type(e).__name__}: {e}")
+
+def login_net_diag(sb, label=""):
+    """打印登录页 Turnstile 加载现场: 脚本标签/资源耗时/报错/frame/widget 文案"""
+    raw = js(sb, LOGIN_NET_DIAG_JS, "")
+    print(f"🧪 [登录诊断{(' · ' + label) if label else ''}]")
+    try:
+        d = json.loads(raw) if raw else {}
+    except Exception:
+        d = {"error": str(raw)[:200]}
+    print(f"   url={d.get('url', '')} readyState={d.get('readyState', '')} "
+          f"typeof window.turnstile={d.get('turnstileType', '')} hasRender={d.get('hasRender')}")
+    print(f"   script 总数={d.get('scriptsTotal', '?')} api 脚本: {d.get('apiScripts', '')}")
+    print(f"   CF/GTM 资源(total {d.get('resTotal', '?')}): {' | '.join(d.get('resources') or []) or '无'}")
+    print(f"   frames: {_frame_urls(sb)}")
+    print(f"   widget 文案: {turnstile_widget_text(sb)[:300]}")
+    for k in ("errors", "rejects", "console"):
+        for item in (d.get(k) or []):
+            print(f"   {k}: {str(item)[:220]}")
+    if d.get("error"):
+        print(f"   diag-error: {str(d['error'])[:200]}")
+    page_fetch_api_probe(sb)
 
 # Turnstile 的 checkbox iframe 在 closed shadow root 里, JS 查不到; 只能让 CDP 穿透拿 nodeId
 # 再取 boxModel, 否则算出来的点击坐标会落在登录按钮上(点 5 次都在点 Sign In)。
@@ -693,6 +861,9 @@ def turnstile_token(sb) -> str:
     return token if isinstance(token, str) else ""
 
 def _click_turnstile(sb, locate_timeout=10) -> bool:
+    if not turnstile_api_ready(sb):
+        print("ℹ️ window.turnstile 尚未就绪, 暂不点击(避免点到占位框/登录按钮)")
+        return False
     # 首选 CDP 穿透拿到的真实 widget 坐标; JS 侧只看得见 closed shadow root 的外壳,
     # 算出来的点会偏到登录按钮上。
     box = turnstile_widget_box(sb)
@@ -749,12 +920,14 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
             return True
         if time.time() >= next_click:
             clicks += 1
-            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
+            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框... (widget 文案: {turnstile_widget_text(sb)[:160]})")
             click_turnstile(sb)
             next_click = time.time() + 10 + random.uniform(0, 3)
         time.sleep(2)
     ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
+    if not ok:
+        print(f"   [widget 最终文案] {turnstile_widget_text(sb)[:300]}")
     return ok
 
 def handle_turnstile(sb) -> bool:
@@ -766,11 +939,14 @@ def handle_login_turnstile(sb, wait_timeout=40) -> bool:
     # Turnstile 由 api.js 异步渲染, 首次加载可能慢
     if not turnstile_api_ready(sb):
         print("ℹ️ window.turnstile 未就绪, 等页面自带 api.js 加载...")
-        wait_turnstile_api(sb, timeout=20)
+        if not wait_turnstile_api(sb, timeout=90):
+            login_net_diag(sb, "等待 api.js 超时")
+            return False
     if wait_turnstile_present(sb, timeout=wait_timeout):
         return handle_turnstile(sb)
     print(f"ℹ️ {wait_timeout} 秒内未检测到 Turnstile, 打印现场诊断")
     diag_turnstile_dom(sb)
+    login_net_diag(sb, "未检测到 widget")
     state = probe_turnstile_script(sb)
     if state == "ok":
         print("⏳ Turnstile 脚本可加载, 再等待组件渲染 20 秒...")
@@ -787,7 +963,7 @@ def open_login_form(sb, proxy_url: str = ""):
     sb.sleep(3)
     # 不再手工注入 api.js: 页面自带 <script src=".../turnstile/v0/api.js?render=explicit">,
     # 只要等它把 window.turnstile 装上即可(注入的那份会因查不到自身 script 标签而报错)
-    wait_turnstile_api(sb, timeout=30)
+    wait_turnstile_api(sb, timeout=90)
     sb.click('button[type="submit"]')  # 点击 Continue with email 按钮
     try:
         sb.wait_for_element('input[type="email"]', timeout=25)
@@ -1419,6 +1595,7 @@ def main():
 
     with SB(**sb_kwargs) as sb:
         block_tracking_domains(sb)
+        install_login_diag_hooks(sb)
         try:
             ip = get_current_ip(PROXY_URL if IS_PROXY else "")
             print(f"📍 当前出口IP: {ip}")
@@ -1439,6 +1616,7 @@ def main():
                     open_login_form(sb, PROXY_URL if IS_PROXY else "")
                     if not handle_login_turnstile(sb, wait_timeout=25):
                         print("❌ 登录界面 Turnstile 仍未就绪，跳过提交(前端会拦截登录)")
+                        login_net_diag(sb, "登录 Turnstile 最终失败")
                         save_debug_artifacts(sb, "login_turnstile", {"note": "login turnstile missing"})
 
                 if not turnstile_token(sb):
