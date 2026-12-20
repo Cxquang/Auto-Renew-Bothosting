@@ -1052,6 +1052,70 @@ def handle_login_turnstile(sb, wait_timeout=40) -> bool:
     print("⚠️ 登录页 Turnstile 不可用, 前端会拦截登录请求")
     return False
 
+# 登录页表单诊断: 列出 input/button, 判断两步登录时密码框为何没出现
+LOGIN_FORM_DIAG_JS = """
+var out = {url: location.href, inputs: [], buttons: []};
+var ins = document.querySelectorAll('input');
+for (var i = 0; i < ins.length; i++) {
+    var el = ins[i];
+    var r = el.getBoundingClientRect();
+    var st = window.getComputedStyle(el);
+    var vis = r.width > 0 && r.height > 0 && st && st.display !== 'none' && st.visibility !== 'hidden';
+    out.inputs.push((el.type || 'text') + ' name=' + (el.name || '') + ' visible=' + vis);
+}
+var bts = document.querySelectorAll('button, [role="button"], a.btn');
+for (var j = 0; j < bts.length; j++) {
+    var b = bts[j];
+    var rb = b.getBoundingClientRect();
+    var stb = window.getComputedStyle(b);
+    var bvis = rb.width > 0 && rb.height > 0 && stb && stb.display !== 'none' && stb.visibility !== 'hidden';
+    out.buttons.push({text: (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 50),
+                      type: b.type || '', visible: bvis});
+}
+return JSON.stringify(out);
+"""
+
+def diag_login_form(sb, label=""):
+    """打印登录页当前 input/button 清单(诊断两步登录/页面被拦)"""
+    raw = js(sb, LOGIN_FORM_DIAG_JS, "")
+    try:
+        d = json.loads(raw or "{}")
+    except Exception:
+        d = {"url": str(raw)[:100]}
+    print(f"🧭 [登录表单诊断{(' · ' + label) if label else ''}] url={d.get('url', '')}")
+    for it in (d.get('inputs') or []):
+        print(f"   input: {it}")
+    for bt in (d.get('buttons') or []):
+        print(f"   button: '{bt.get('text')}' type={bt.get('type')} visible={bt.get('visible')}")
+
+# 两步登录: 填完邮箱后点击"继续/下一步"按钮, 进入密码步骤
+CLICK_LOGIN_CONTINUE_JS = """
+var bts = document.querySelectorAll('button, [role="button"]');
+for (var i = 0; i < bts.length; i++) {
+    var t = (bts[i].innerText || bts[i].textContent || '').toLowerCase();
+    if (/(continue|next|sign in|log in|继续|下一步|登录)/.test(t)) {
+        var r = bts[i].getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) { bts[i].click(); return 'clicked: ' + (bts[i].innerText || '').trim().slice(0, 40); }
+    }
+}
+for (var j = 0; j < bts.length; j++) {
+    if (bts[j].type === 'submit') {
+        var r2 = bts[j].getBoundingClientRect();
+        if (r2.width > 0 && r2.height > 0) { bts[j].click(); return 'clicked submit: ' + (bts[j].innerText || '').trim().slice(0, 40); }
+    }
+}
+return 'not found';
+"""
+
+def _click_login_continue(sb) -> bool:
+    try:
+        r = str(js(sb, CLICK_LOGIN_CONTINUE_JS, "") or "")
+        print(f"🖱️ 点击登录继续按钮: {r}")
+        return r.startswith("clicked")
+    except Exception as e:
+        print(f"⚠️ 点击继续失败: {type(e).__name__}: {e}")
+        return False
+
 # 打开登录页 -> 等页面自带 api.js 就绪 -> Continue with email -> 填写邮箱密码(供失败重试复用)
 def open_login_form(sb, proxy_url: str = ""):
     print(f"🌐 访问 {BASE_URL}/login")
@@ -1076,6 +1140,17 @@ def open_login_form(sb, proxy_url: str = ""):
     print("📧 填写邮箱...")
     sb.input('input[type="email"]', EMAIL)
     sb.sleep(1)
+    # 登录页可能是两步流程: 填邮箱 -> 点"继续/下一步" -> 出现密码框 + Turnstile
+    if not sb.is_element_visible('input[type="password"]'):
+        print("ℹ️ 密码框未出现(可能是两步登录), 打印表单诊断并尝试点击继续...")
+        diag_login_form(sb, "填邮箱后")
+        if not _click_login_continue(sb):
+            print("⚠️ 未找到继续按钮")
+        try:
+            sb.wait_for_element('input[type="password"]', timeout=10)
+        except Exception:
+            print("⚠️ 点击继续后密码框仍未出现")
+            diag_login_form(sb, "点继续后")
     print("🔑 填写密码...")
     sb.input('input[type="password"]', PASSWORD)
     sb.sleep(1)
