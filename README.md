@@ -17,7 +17,9 @@
 | EMAIL              | ✅ 必填  | 登录和通知使用的Email,必须填写                          |
 | PASSWORD           | ✅ 必填  | 登录密码,必填,在控制台右上角头像里去设置                 |
 | NODE_LINK          | ❌ 可选  | 代理链接（如 vless:// vmess:// trojan:// hysteria2:// tuic:// anytls:// socks5:// )|
-| RESIDENTIAL_PROXY  | ❌ 可选  | 住宅代理（`user:pass@host:port` 或 `http://user:pass@host:port`），仅用于最后提交续期请求；登录与 Turnstile 仍走直连浏览器，粘性会话建议 ≥30 分钟 |
+| RESIDENTIAL_PROXY  | ❌ 可选  | 住宅代理（`user:pass@host:port` 或 `http://user:pass@host:port`），浏览器(登录+Turnstile+续期)与提交请求都走它，粘性会话建议 ≥30 分钟 |
+| IS_PROXY           | ❌ 可选  | 环境变量，设为 `true` 让浏览器整体走代理（登录+Turnstile+续期同出口 IP）；默认 `false` 直连。本地 Clash 设 `IS_PROXY=true` 即可（默认走 `127.0.0.1:1080`） |
+| PROXY_SERVER       | ❌ 可选  | 配合 `IS_PROXY=true` 的浏览器代理地址（`http://host:port` 或 `socks5://host:port`）；不填默认 `socks5://127.0.0.1:1080` |
 | MP_URL             | ❌ 可选  | MoviePilot 访问地址，如 `mp.example.com`（不写协议默认走 https），需与 MP_APIKEY 一起配置 |
 | MP_APIKEY          | ❌ 可选  | MoviePilot UrlNotify 插件的 apikey（用于发送通知）                 |
 | MP_CHANNEL         | ❌ 可选  | 通知渠道（Wechat/Feishu/Telegram/Slack 等），不填则使用插件默认配置    |
@@ -38,6 +40,7 @@
 ## 注意事项
 * 必填变量必须要填写
 * NODE_LINK支持的代理协议有：vmess,vless,hysteria2,tuic,anytls,socks5等
+* 登录时若 `window.turnstile` 加载不出（日志出现「api.js 标签: 未挂载」），说明 challenges.cloudflare.com 直连被拦；本地设 `IS_PROXY=true` 让浏览器整体走代理（默认 `socks5://127.0.0.1:1080`，即 Clash 混合端口，端口不同时另设 `PROXY_SERVER`）
 * 自动续期不代表可以无底线的薅羊毛,不建议多账号
 * cron运行时间不一定准确,得根据实际到期时间修改,可在设置里暂停actions功能再开启
 

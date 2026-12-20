@@ -179,11 +179,16 @@ def wait_turnstile_api(sb, timeout=90) -> bool:
         waited = time.time() - start
         if waited - last_log >= 5:
             last_log = waited
-            src = str(js(sb, TURNSTILE_API_SCRIPT_JS, "") or "未找到")[:90]
-            print(f"⏳ 等待 window.turnstile... {int(waited)}s (api.js 标签: {src})")
+            src = str(js(sb, TURNSTILE_API_SCRIPT_JS, "") or "")[:90]
+            tag = ("已挂载: " + src) if src else "未挂载"
+            print(f"⏳ 等待 window.turnstile... {int(waited)}s (api.js 标签: {tag})")
         time.sleep(1)
-    src = js(sb, TURNSTILE_API_SCRIPT_JS, "") or "未找到"
-    print(f"❌ {timeout} 秒内 window.turnstile 仍未就绪 (api.js 标签: {src})")
+    src = str(js(sb, TURNSTILE_API_SCRIPT_JS, "") or "")
+    if src:
+        print(f"❌ {timeout} 秒内 window.turnstile 仍未就绪 (api.js 标签已挂载但脚本未执行完: {src[:90]})")
+    else:
+        print(f"❌ {timeout} 秒内 window.turnstile 仍未就绪 (页面里没有 api.js 标签: "
+              f"主站 JS 可能未加载/被拦, 或 challenges.cloudflare.com 无法访问, 建议开启浏览器代理)")
     return False
 
 def _collect_cdp_text(root, parts, max_nodes=4000):
@@ -208,8 +213,11 @@ def _collect_cdp_text(root, parts, max_nodes=4000):
 
 def turnstile_widget_text(sb, max_nodes=4000) -> str:
     """读取 Turnstile widget 内的文案(Verifying / Verification failed / 勾选状态)。
-    优先按 CDP frame tree 找到 challenges.cloudflare.com 的 iframe, 在它的上下文里取 innerText;
-    取不到再退回整页 DOM.getDocument(pierce=True) 的文本节点。"""
+    依次尝试: 1) 浏览器级 CDP 读 challenge OOPIF 的 innerText;
+    2) 页面 CDP frame tree 里的子 frame; 3) 整页 DOM.getDocument(pierce=True) 文本节点。"""
+    oop = _oopif_challenge_text(sb)
+    if oop and not oop.startswith("<"):
+        return oop
     frames = []
     try:
         tree = sb.driver.execute_cdp_cmd("Page.getFrameTree", {})
@@ -244,7 +252,71 @@ def turnstile_widget_text(sb, max_nodes=4000) -> str:
         return f"<CDP 读取失败: {type(e).__name__}: {e}>"
     parts = []
     _collect_cdp_text(doc.get("root") or {}, parts, max_nodes)
-    return re.sub(r"\s+", " ", " ".join(parts))[:600]
+    txt = re.sub(r"\s+", " ", " ".join(parts))
+    if "__sveltekit" in txt:
+        return "<整页文本, 未取到 widget 文案> " + txt[:160]
+    return txt[:600]
+
+def _oopif_challenge_text(sb) -> str:
+    """Turnstile 的 iframe 是 OOPIF(独立进程), Page.getFrameTree 看不到;
+    用浏览器级 CDP WebSocket 连上 debuggerAddress, 找到 iframe target, attach 后读它的 innerText。"""
+    try:
+        import websocket
+        import urllib.request as _urlreq
+    except Exception as e:
+        return f"<缺少 websocket-client: {type(e).__name__}: {e}>"
+    ws = None
+    try:
+        caps = sb.driver.capabilities or {}
+        addr = ((caps.get("goog:chromeOptions") or {}).get("debuggerAddress") or "")
+        if not addr:
+            return "<无 debuggerAddress>"
+        info = json.loads(_urlreq.urlopen(f"http://{addr}/json/version", timeout=5).read().decode())
+        ws = websocket.create_connection(info.get("webSocketDebuggerUrl"), timeout=8, suppress_origin=True)
+        seq = [0]
+        def send(method, params=None, session=None):
+            seq[0] += 1
+            my = seq[0]
+            msg = {"id": my, "method": method, "params": params or {}}
+            if session:
+                msg["sessionId"] = session
+            ws.send(json.dumps(msg))
+            for _ in range(60):
+                resp = json.loads(ws.recv())
+                if resp.get("id") == my:
+                    return resp
+            return {}
+        tinfo = (send("Target.getTargets").get("result") or {}).get("targetInfos") or []
+        out = []
+        for t in tinfo:
+            u = str(t.get("url") or "")
+            if t.get("type") != "iframe":
+                continue
+            if "challenges.cloudflare.com" not in u and "challenge-platform" not in u:
+                continue
+            sid = (send("Target.attachToTarget", {"targetId": t.get("targetId"), "flatten": True}).get("result") or {}).get("sessionId")
+            if not sid:
+                out.append("<attach 失败>")
+                continue
+            r = send("Runtime.evaluate",
+                     {"expression": "(document.body ? document.body.innerText : '')", "returnByValue": True},
+                     session=sid)
+            val = (((r.get("result") or {}).get("result") or {}).get("value") or "")
+            txt = re.sub(r"\s+", " ", str(val)).strip()
+            out.append(txt[:300] or "<空>")
+            send("Target.detachFromTarget", {"sessionId": sid})
+        if not out:
+            brief = ",".join(str(t.get("type")) + ":" + str(t.get("url") or "")[:50] for t in tinfo)
+            return "<无 challenge iframe; targets: " + brief[:260] + ">"
+        return " | ".join(out)[:600]
+    except Exception as e:
+        return f"<OOPIF读取失败: {type(e).__name__}: {str(e)[:120]}>"
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
 
 # 页面里 cloudflare 相关资源的加载结果, 用判断是"脚本没下来"还是"脚本下来但验证不过"
 RESOURCE_DIAG_JS = """
@@ -311,14 +383,17 @@ try {
     out.turnstileType = typeof window.turnstile;
     out.hasRender = !!(window.turnstile && window.turnstile.render);
     var scriptInfo = [];
+    var allScripts = [];
     for (var i = 0; i < document.scripts.length; i++) {
         var s = document.scripts[i];
         var src = s.src || '';
+        allScripts.push(src ? src.split('?')[0].slice(0, 90) : '(inline)');
         if (src.indexOf('challenges.cloudflare.com') >= 0 || src.indexOf('googletagmanager') >= 0) {
             scriptInfo.push(src.slice(0, 110) + ' (async=' + s.async + ',defer=' + s.defer + ')');
         }
     }
     out.apiScripts = scriptInfo.join(' ; ') || '无';
+    out.allScripts = allScripts;
     out.scriptsTotal = document.scripts.length;
     var res = [];
     var rs = performance.getEntriesByType('resource') || [];
@@ -383,6 +458,9 @@ def login_net_diag(sb, label=""):
     print(f"   url={d.get('url', '')} readyState={d.get('readyState', '')} "
           f"typeof window.turnstile={d.get('turnstileType', '')} hasRender={d.get('hasRender')}")
     print(f"   script 总数={d.get('scriptsTotal', '?')} api 脚本: {d.get('apiScripts', '')}")
+    all_scripts = d.get('allScripts') or []
+    if all_scripts:
+        print(f"   全部 script: {' | '.join(all_scripts)[:600]}")
     print(f"   CF/GTM 资源(total {d.get('resTotal', '?')}): {' | '.join(d.get('resources') or []) or '无'}")
     print(f"   frames: {_frame_urls(sb)}")
     print(f"   widget 文案: {turnstile_widget_text(sb)[:300]}")
@@ -399,35 +477,34 @@ def turnstile_widget_box(sb):
     """返回 widget 的页面坐标 {x,y,w,h,src}, 取不到返回 None"""
     try:
         doc = sb.driver.execute_cdp_cmd("DOM.getDocument", {"depth": -1, "pierce": True})
-        root_id = (doc.get("root") or {}).get("nodeId")
-        if not root_id:
-            return None
-        res = sb.driver.execute_cdp_cmd(
-            "DOM.querySelectorAll",
-            {"nodeId": root_id,
-             "selector": 'iframe[src*="challenges.cloudflare.com"], iframe[src*="challenge-platform"]'},
-        )
-        for nid in (res.get("nodeIds") or []):
-            try:
-                box = sb.driver.execute_cdp_cmd("DOM.getBoxModel", {"nodeId": nid})
-            except Exception:
-                continue
-            content = (box.get("model") or {}).get("content") or []
-            if len(content) < 8:
-                continue
-            xs, ys = content[0::2], content[1::2]
-            x, y = min(xs), min(ys)
-            w, h = max(xs) - x, max(ys) - y
-            if w < 40 or h < 20:
-                continue
-            desc = sb.driver.execute_cdp_cmd("DOM.describeNode", {"nodeId": nid})
-            attrs = (desc.get("node") or {}).get("attributes") or []
-            src = ""
-            for i in range(0, len(attrs) - 1, 2):
-                if attrs[i] == "src":
-                    src = attrs[i + 1]
-                    break
-            return {"x": int(x), "y": int(y), "w": int(w), "h": int(h), "src": src}
+        # DOM.querySelectorAll 不穿透 closed shadow root, 改为自己遍历 pierce 后的整棵树找 IFRAME
+        stack = [doc.get("root") or {}]
+        while stack:
+            node = stack.pop()
+            if node.get("nodeName") == "IFRAME" and node.get("nodeId"):
+                attrs = node.get("attributes") or []
+                amap = {attrs[i]: attrs[i + 1] for i in range(0, len(attrs) - 1, 2)}
+                src = amap.get("src", "")
+                if "challenges.cloudflare.com" in src or "challenge-platform" in src:
+                    try:
+                        box = sb.driver.execute_cdp_cmd("DOM.getBoxModel", {"nodeId": node["nodeId"]})
+                    except Exception:
+                        box = None
+                    content = ((box or {}).get("model") or {}).get("content") or []
+                    if len(content) >= 8:
+                        xs, ys = content[0::2], content[1::2]
+                        x, y = min(xs), min(ys)
+                        w, h = max(xs) - x, max(ys) - y
+                        if w >= 40 and h >= 20:
+                            return {"x": int(x), "y": int(y), "w": int(w), "h": int(h), "src": src}
+            for key in ("children", "shadowRoots"):
+                val = node.get(key)
+                if isinstance(val, list):
+                    stack.extend([v for v in val if isinstance(v, dict)])
+                elif isinstance(val, dict):
+                    stack.append(val)
+            if isinstance(node.get("contentDocument"), dict):
+                stack.append(node["contentDocument"])
     except Exception as e:
         print(f"⚠️ CDP 读取 Turnstile widget 失败: {type(e).__name__}: {e}")
     return None
@@ -907,6 +984,16 @@ def click_turnstile(sb) -> bool:
     # 无效, 还会在日志里伪装成"点了"; 这里不再调用, 宁可如实报告点不到。
     return False
 
+def _live_shot(sb, name: str):
+    """调试期整窗截图: 存到工作目录 renew_debug_live_<name>.png(CI 随 artifact 上传)"""
+    try:
+        path = os.path.join(os.getcwd(), f"renew_debug_live_{name}.png")
+        with open(path, "wb") as f:
+            f.write(sb.driver.get_screenshot_as_png())
+        print(f"📸 已保存调试截图: {os.path.basename(path)}")
+    except Exception as e:
+        print(f"⚠️ 调试截图失败({name}): {type(e).__name__}: {e}")
+
 def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
     if turnstile_token(sb):
         return True
@@ -914,20 +1001,30 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
     deadline = time.time() + timeout
     next_click = time.time() + first_wait
     clicks = 0
+    last_state = None
     while time.time() < deadline:
         if turnstile_token(sb):
             print(f"✅ {tag}已通过(已获取 token)")
+            _live_shot(sb, f"{tag}_passed")
             return True
+        state = turnstile_widget_text(sb)
+        if state != last_state:
+            last_state = state
+            print(f"   [widget 状态] {state[:200]}")
         if time.time() >= next_click:
             clicks += 1
-            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框... (widget 文案: {turnstile_widget_text(sb)[:160]})")
+            _live_shot(sb, f"{tag}_c{clicks}_before")
+            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
             click_turnstile(sb)
+            time.sleep(3)
+            _live_shot(sb, f"{tag}_c{clicks}_after")
             next_click = time.time() + 10 + random.uniform(0, 3)
         time.sleep(2)
     ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     if not ok:
         print(f"   [widget 最终文案] {turnstile_widget_text(sb)[:300]}")
+        _live_shot(sb, f"{tag}_timeout")
     return ok
 
 def handle_turnstile(sb) -> bool:
@@ -961,21 +1058,31 @@ def open_login_form(sb, proxy_url: str = ""):
     sb.open(f"{BASE_URL}/login")
     sb.wait_for_ready_state_complete()
     sb.sleep(3)
-    # 不再手工注入 api.js: 页面自带 <script src=".../turnstile/v0/api.js?render=explicit">,
-    # 只要等它把 window.turnstile 装上即可(注入的那份会因查不到自身 script 标签而报错)
-    wait_turnstile_api(sb, timeout=90)
-    sb.click('button[type="submit"]')  # 点击 Continue with email 按钮
+    # 页面是懒加载 Turnstile 的: 实测打开后静等 90 秒都没有 api.js 标签, 点击表单后几秒内就绪.
+    # 所以先点 Continue with email / 表单(进入表单后页面才会挂 Turnstile), 填邮箱密码, 最后再等 window.turnstile.
     try:
-        sb.wait_for_element('input[type="email"]', timeout=25)
+        if not sb.is_element_visible('input[type="email"]'):
+            sb.click('button[type="submit"]')  # 点击 Continue with email 按钮
     except Exception:
-        print("⚠️ 25 秒内未出现邮箱输入框, 继续尝试填写")
+        try:
+            sb.click('button[type="submit"]')
+        except Exception:
+            pass
+    try:
+        sb.wait_for_element('input[type="email"]', timeout=15)
+    except Exception:
+        print("⚠️ 15 秒内未出现邮箱输入框, 继续尝试填写")
     sb.sleep(2)
     print("📧 填写邮箱...")
     sb.input('input[type="email"]', EMAIL)
     sb.sleep(1)
     print("🔑 填写密码...")
     sb.input('input[type="password"]', PASSWORD)
-    sb.sleep(3)
+    sb.sleep(1)
+    # 不再手工注入 api.js: 页面自带 api.js(render=explicit), 只要等它把 window.turnstile 装上即可
+    if not wait_turnstile_api(sb, timeout=90):
+        login_net_diag(sb, "登录表单 api.js 等待超时")
+    sb.sleep(1)
     
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
@@ -1297,9 +1404,10 @@ def find_outer_renew_button(sb):
             continue
     return None, None, None
 
-# ---------- 方案 A: 浏览器直连取 token, 仅续期提交走住宅代理 ----------
-# Chrome 的代理只能在启动时固定, 无法按请求切换; 而住宅代理下 Cloudflare 的 Turnstile 加载不出来。
-# 所以登录/过验证用直连浏览器, 最后那一次 POST 交给 Python 经住宅代理发出。
+# ---------- 方案 A: 浏览器取 token, 续期提交走住宅代理 ----------
+# Chrome 的代理只能在启动时固定, 无法按请求切换。
+# 浏览器与提交请求都走住宅代理(出口 IP 一致)时 Turnstile 才能稳定加载;
+# 最后那一次 POST 额外交给 Python 经住宅代理发出(带 Chrome TLS 指纹, 更可控)。
 SUBMIT_PROXY_URL = ""     # 归一化后的 Python 代理地址
 SUBMIT_PROXY_DISPLAY = ""
 
@@ -1575,11 +1683,12 @@ def main():
     IS_PROXY = IS_PROXY and bool(SB_PROXY)
     HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true" 
 
-    # 方案 A: 浏览器保持直连(否则 Turnstile 加载不出来), 只有续期那一 POST 走住宅代理
+    # 方案 A: 浏览器走代理加载 Turnstile(与提交同出口 IP), 续期那一 POST 也走住宅代理
     _, SUBMIT_PROXY_URL, SUBMIT_PROXY_DISPLAY = normalize_proxy(
         os.environ.get("SUBMIT_PROXY", "").strip())
     if SUBMIT_PROXY_URL:
-        print(f"📤 仅续期提交使用住宅代理: {SUBMIT_PROXY_DISPLAY}（浏览器保持直连）")
+        browser_mode = "浏览器走代理" if IS_PROXY else "浏览器直连"
+        print(f"📤 仅续期提交使用住宅代理: {SUBMIT_PROXY_DISPLAY}（{browser_mode}）")
         try:
             print(f"📍 住宅代理出口IP: {get_current_ip(SUBMIT_PROXY_URL)}")
         except Exception as e:
