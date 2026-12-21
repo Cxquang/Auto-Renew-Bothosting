@@ -41,6 +41,29 @@ jobs:
           echo "PROXY_SERVER=$RESIDENTIAL_PROXY" >> "$GITHUB_ENV"
           echo "✅ 已配置住宅代理: 浏览器(登录+Turnstile+续期)与提交均走住宅代理"
 
+      - name: 🔍 直测 challenges.cloudflare.com/api.js (走住宅代理)
+        if: env.RESIDENTIAL_PROXY != ''
+        run: |
+          PROXY_URL="$RESIDENTIAL_PROXY"
+          case "$PROXY_URL" in
+            http://*|https://*) ;;
+            *) PROXY_URL="http://$PROXY_URL" ;;
+          esac
+          echo "代理 host:port = $(echo "$PROXY_URL" | sed -E 's#^(https?://)?[^@]+@##')"
+          echo "=== api.js 直测 ==="
+          curl -sS -o /tmp/api_js.bin \
+            -w "HTTP %{http_code} | %{size_download}B | 总耗时%{time_total}s | 连接%{time_connect}s | 首字节%{time_starttransfer}s\n" \
+            --max-time 20 -x "$PROXY_URL" \
+            "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" \
+            && { echo "--- api.js 内容头部 ---"; head -c 260 /tmp/api_js.bin; echo; } \
+            || echo "❌ api.js curl 失败(连接挂起/超时)"
+          echo "=== 对照组 static.cloudflareinsights.com ==="
+          curl -sS -o /dev/null \
+            -w "HTTP %{http_code} | %{size_download}B | 总耗时%{time_total}s\n" \
+            --max-time 20 -x "$PROXY_URL" \
+            "https://static.cloudflareinsights.com/beacon.min.js" \
+            || echo "❌ 对照组也失败"
+
       - name: ⚙ 设置代理 (sing-box)
         if: env.RESIDENTIAL_PROXY == ''
         continue-on-error: true
