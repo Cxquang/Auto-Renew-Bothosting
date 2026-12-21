@@ -19,6 +19,10 @@ MP_URL = MP_URL.rstrip("/")
 
 BASE_URL = "https://bot-hosting.net"
 
+# CDP Mode 激活标志: True 表示 WebDriver 已 disconnect 走纯 CDP, 此时任何 sb.driver.* 调用
+# 都会触发 reconnect 暴露自动化痕迹, 故诊断/优化函数须据此跳过
+_CDP_ACTIVE = False
+
 if not (EMAIL and PASSWORD):
     print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
     sys.exit(1)
@@ -369,6 +373,9 @@ DIAG_HOOK_JS = """
 
 def install_login_diag_hooks(sb):
     """页面导航前挂 error/console 钩子, 记录脚本加载失败与前端报错(诊断用)"""
+    if _CDP_ACTIVE:
+        print("🐙 CDP Mode: 跳过诊断钩子注入(避免 WebDriver reconnect 暴露痕迹)")
+        return
     try:
         sb.driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": DIAG_HOOK_JS})
         print("🧪 已安装登录页诊断钩子(error/console/unhandledrejection)")
@@ -535,6 +542,9 @@ TRACKER_URL_PATTERNS = [
 ]
 
 def block_tracking_domains(sb):
+    if _CDP_ACTIVE:
+        print("🐙 CDP Mode: 跳过广告拦截(避免 WebDriver reconnect 暴露痕迹)")
+        return
     try:
         sb.driver.execute_cdp_cmd("Network.enable", {})
         sb.driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": TRACKER_URL_PATTERNS})
@@ -1138,7 +1148,7 @@ def open_login_form(sb, proxy_url: str = ""):
         print("⚠️ 15 秒内未出现邮箱输入框, 继续尝试填写")
     sb.sleep(2)
     print("📧 填写邮箱...")
-    sb.input('input[type="email"]', EMAIL)
+    sb.type('input[type="email"]', EMAIL)
     sb.sleep(1)
     # 登录页可能是两步流程: 填邮箱 -> 点"继续/下一步" -> 出现密码框 + Turnstile
     if not sb.is_element_visible('input[type="password"]'):
@@ -1152,7 +1162,7 @@ def open_login_form(sb, proxy_url: str = ""):
             print("⚠️ 点击继续后密码框仍未出现")
             diag_login_form(sb, "点继续后")
     print("🔑 填写密码...")
-    sb.input('input[type="password"]', PASSWORD)
+    sb.type('input[type="password"]', PASSWORD)
     sb.sleep(1)
     # 不再手工注入 api.js: 页面自带 api.js(render=explicit), 只要等它把 window.turnstile 装上即可
     if not wait_turnstile_api(sb, timeout=90):
@@ -1489,10 +1499,13 @@ SUBMIT_PROXY_DISPLAY = ""
 def get_browser_cookies(sb) -> dict:
     """取浏览器里的 bot-hosting 会话 cookie；剔除与出口 IP 绑定的 Cloudflare cookie"""
     try:
-        jar = sb.driver.get_cookies() or []
-    except Exception as e:
-        print(f"⚠️ 读取浏览器 cookie 失败: {e}")
-        return {}
+        jar = sb.get_all_cookies() or []  # CDP Mode 兼容
+    except Exception:
+        try:
+            jar = sb.driver.get_cookies() or []
+        except Exception as e:
+            print(f"⚠️ 读取浏览器 cookie 失败: {e}")
+            return {}
     skip = {"__cf_bm", "cf_clearance", "__cfruid", "_cfuvid"}
     cookies = {}
     for c in jar:
@@ -1745,7 +1758,7 @@ def save_debug_artifacts(sb, tag: str, evidence=None):
 
 # 主流程
 def main():
-    global SUBMIT_PROXY_URL, SUBMIT_PROXY_DISPLAY
+    global SUBMIT_PROXY_URL, SUBMIT_PROXY_DISPLAY, _CDP_ACTIVE
     print("#" * 25)
     print("   Bot-hosting 自动续期")
     print("#" * 25)
@@ -1778,6 +1791,14 @@ def main():
         print("🍭 未使用代理，直连访问")
 
     with SB(**sb_kwargs) as sb:
+        # CDP Mode: UC Mode 的继任者, 直接用 Chrome DevTools Protocol 控制浏览器, 反检测更强。
+        # UC Mode 的 uc_driver 对 Cloudflare Turnstile 已不够(api.js 会被挂起), 故升级到 CDP Mode。
+        try:
+            sb.activate_cdp_mode()
+            _CDP_ACTIVE = True
+            print("🐙 已激活 CDP Mode(反检测增强, 诊断钩子/广告拦截已停用以减少痕迹)")
+        except Exception as e:
+            print(f"⚠️ CDP Mode 激活失败, 回退 UC Mode: {type(e).__name__}: {e}")
         block_tracking_domains(sb)
         install_login_diag_hooks(sb)
         try:
