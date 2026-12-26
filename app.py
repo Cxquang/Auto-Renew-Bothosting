@@ -606,13 +606,27 @@ def _cdp_turnstile_iframes(sb):
 
 # ---------------- defaults (skill 调参项) ----------------
 FIRST_WAIT = 8.0        # 首次点击前的等待秒数
-CLICK_RETRY = 10.0      # 两次点击的基础间隔
-CLICK_JITTER = 3.0      # 随机抖动, 避免点击节奏过于规律
+CLICK_RETRY = 25.0      # 两次点击的基础间隔(留足时间让 challenge 完成, 避免连点打断验证)
+CLICK_JITTER = 5.0      # 随机抖动, 避免点击节奏过于规律
 XPAD = 30               # 组件左缘到复选框中心的像素偏移
 
 
 # 可选: 通过 TURNSTILE_TZ 把浏览器时区对齐出口 IP(如 Asia/Tokyo), 默认不覆盖
 TURNSTILE_TZ = (os.environ.get("TURNSTILE_TZ") or "").strip()
+
+
+def detect_timezone_by_ip(ip: str) -> str:
+    """按出口 IP 查询时区, 用于把浏览器时区对齐出口 IP; 失败返回空串。"""
+    if not ip:
+        return ""
+    try:
+        resp = requests.get(f"http://ip-api.com/json/{ip}",
+                            params={"fields": "timezone"}, timeout=8)
+        data = resp.json()
+        tz = str(data.get("timezone") or "")
+        return tz if "/" in tz else ""
+    except Exception:
+        return ""
 
 
 def apply_timezone(sb, tz=None) -> None:
@@ -805,8 +819,11 @@ def _human_mouse_move(x: int, y: int):
     steps = random.randint(4, 7)
     for i in range(1, steps + 1):
         t = i / steps
-        mx = int(sx + (x - sx) * t + random.uniform(-8, 8))
-        my = int(sy + (y - sy) * t + random.uniform(-8, 8))
+        if i == steps:
+            mx, my = int(x), int(y)  # 最后一步精确落点, 避免抖动导致点偏
+        else:
+            mx = int(sx + (x - sx) * t + random.uniform(-8, 8))
+            my = int(sy + (y - sy) * t + random.uniform(-8, 8))
         subprocess.run(["xdotool", "mousemove", str(mx), str(my)],
                        timeout=2, stderr=subprocess.DEVNULL)
         time.sleep(random.uniform(0.06, 0.18))
@@ -858,11 +875,22 @@ def turnstile_token(sb) -> str:
 
 
 def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
-    """Tier 1: 视口坐标换算成屏幕坐标后 OS 级点击 (含 DPI 缩放校正)。"""
+    """视口坐标换算成屏幕坐标后 OS 级点击; 优先用 CDP 穿透拿到的 iframe 盒子定位复选框。"""
     coords = None
     errors = []
     deadline = time.time() + locate_timeout
     while time.time() < deadline:
+        # CDP 穿透 closed shadow root 拿到的 iframe 盒子比 JS 外壳更准
+        try:
+            for item in (_cdp_turnstile_iframes(sb) or []):
+                box = item.get("box")
+                if box and box[2] > 100 and box[3] > 20:
+                    coords = {"cx": int(box[0] + xpad), "cy": int(box[1] + box[3] / 2)}
+                    break
+        except Exception:
+            pass
+        if coords:
+            break
         coords = js(sb, TS_COORDS_JS % xpad, None, errors)
         if coords:
             break
@@ -880,16 +908,18 @@ def _click_turnstile(sb, locate_timeout=10, xpad=XPAD) -> bool:
 
 def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
     """单次点击尝试, 按 tier 轮换方式 (每轮只点一次, 不连点, 避免打断验证):
-    0: driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案 (pyautogui 真实点击)
-    1: sb.cdp.solve_captcha()        —— CDP 可信点击
-    2: OS 级坐标点击 (Windows ctypes / Linux xdotool, 含 dpr 校正)
-    3: sb.cdp.click_captcha()        —— 兜底
+    0: OS 级精确坐标点击 (Linux xdotool / Windows ctypes)
+    1: driver.uc_gui_click_captcha() —— SeleniumBase 官方 UC 方案 (pyautogui 真实点击)
+    2: sb.cdp.solve_captcha()        —— CDP 可信点击
     返回是否真的发出了点击 (token 是否出现由外层轮询判断)。
     """
     drv = getattr(sb, "driver", None)
     cdp = getattr(sb, "cdp", None)
 
     if tier == 0:
+        return _click_turnstile(sb, locate_timeout=locate_timeout, xpad=xpad)
+
+    if tier == 1:
         if drv is not None and hasattr(drv, "uc_gui_click_captcha"):
             try:
                 print("🖱️ 调用 driver.uc_gui_click_captcha() ...")
@@ -899,7 +929,7 @@ def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
                 print(f"⚠️ uc_gui_click_captcha 出错: {e}")
         return False
 
-    if tier == 1:
+    if tier == 2:
         if cdp is not None and hasattr(cdp, "solve_captcha"):
             try:
                 print("🖱️ 调用 sb.cdp.solve_captcha() ...")
@@ -908,27 +938,12 @@ def click_turnstile(sb, tier=0, locate_timeout=10, xpad=XPAD) -> bool:
             except Exception as e:
                 print(f"⚠️ solve_captcha 出错: {e}")
         return False
-
-    if tier == 2:
-        if _click_turnstile(sb, locate_timeout=locate_timeout, xpad=xpad):
-            return True
-        return False
-
-    if tier == 3:
-        if cdp is not None and hasattr(cdp, "click_captcha"):
-            try:
-                print("🖱️ 调用 sb.cdp.click_captcha() ...")
-                cdp.click_captcha()
-                return True
-            except Exception as e:
-                print(f"⚠️ click_captcha 出错: {e}")
-        return False
     return False
 
 
-def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
+def solve_turnstile(sb, timeout=150, tag="Turnstile", first_wait=FIRST_WAIT,
                     click_retry=CLICK_RETRY, click_jitter=CLICK_JITTER, xpad=XPAD) -> bool:
-    """轮询 token; 每轮最多点一次, 轮换 4 种点击方式; 点击后等满一轮看 token。
+    """轮询 token; 每轮最多点一次, 轮换 3 种点击方式; 点击后等满一轮看 token。
     组件不可见 (invisible/managed 模式) 时不点击, 只等 token 自动出现。
     """
     if turnstile_token(sb):
@@ -953,9 +968,9 @@ def solve_turnstile(sb, timeout=120, tag="Turnstile", first_wait=FIRST_WAIT,
             if cdp_ifr is not None:
                 print(f"🔎 CDP 穿透 iframe: {cdp_ifr}")
             if st.get("present") or st.get("iframe"):
-                tier = attempts % 4
+                tier = attempts % 3
                 attempts += 1
-                print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 (方式 {tier + 1}/4)...")
+                print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 (方式 {tier + 1}/3)...")
                 click_turnstile(sb, tier=tier, xpad=xpad)
                 try:
                     sb.save_screenshot("turnstile_debug.png")
@@ -977,7 +992,7 @@ def handle_turnstile(sb, timeout=120, tag="Turnstile") -> bool:
     return solve_turnstile(sb, timeout=timeout, tag=tag, first_wait=FIRST_WAIT)
 
 # 登录页 Turnstile: 等待渲染并处理; 长时间未出现时判断线路能否加载 Cloudflare 脚本
-def handle_login_turnstile(sb, wait_timeout=40) -> bool:
+def handle_login_turnstile(sb, wait_timeout=50) -> bool:
     # Turnstile 由 api.js 异步渲染, 走住宅代理时首次加载明显更慢
     if wait_turnstile_present(sb, timeout=wait_timeout):
         return handle_turnstile(sb)
@@ -1001,9 +1016,9 @@ def open_login_form(sb, proxy_url: str = ""):
     ensure_turnstile_api(sb, proxy_url)  # 提前注入 api.js, 避免组件挂载时脚本还没下载完
     sb.click('button[type="submit"]')  # 点击 Continue with email 按钮
     try:
-        sb.wait_for_element('input[type="email"]', timeout=25)
+        sb.wait_for_element('input[type="email"]', timeout=35)
     except Exception:
-        print("⚠️ 25 秒内未出现邮箱输入框, 继续尝试填写")
+        print("⚠️ 35 秒内未出现邮箱输入框, 继续尝试填写")
     sb.sleep(3)
     print("📧 填写邮箱...")
     sb.input('input[type="email"]', EMAIL)
@@ -1653,11 +1668,11 @@ def save_debug_artifacts(sb, tag: str, evidence=None):
         except Exception as e:
             print(f"⚠️ 保存网络证据失败: {e}")
 
-SCRIPT_VERSION = "2026-12-24-swiftshader-tz-v2"
+SCRIPT_VERSION = "2026-12-26-browser-proxy-tz-click"
 
 # 主流程
 def main():
-    global SUBMIT_PROXY_URL, SUBMIT_PROXY_DISPLAY
+    global SUBMIT_PROXY_URL, SUBMIT_PROXY_DISPLAY, TURNSTILE_TZ
     print("#" * 25)
     print("   Bot-hosting 自动续期")
     print(f"   version: {SCRIPT_VERSION}")
@@ -1675,7 +1690,8 @@ def main():
     _, SUBMIT_PROXY_URL, SUBMIT_PROXY_DISPLAY = normalize_proxy(
         os.environ.get("SUBMIT_PROXY", "").strip())
     if SUBMIT_PROXY_URL:
-        print(f"📤 仅续期提交使用住宅代理: {SUBMIT_PROXY_DISPLAY}（浏览器保持直连）")
+        browser_mode = "浏览器同样走住宅代理" if IS_PROXY else "浏览器保持直连"
+        print(f"📤 续期提交使用住宅代理: {SUBMIT_PROXY_DISPLAY}（{browser_mode}）")
         try:
             print(f"📍 住宅代理出口IP: {get_current_ip(SUBMIT_PROXY_URL)}")
         except Exception as e:
@@ -1706,6 +1722,11 @@ def main():
         try:
             ip = get_current_ip(PROXY_URL if IS_PROXY else "")
             print(f"📍 当前出口IP: {ip}")
+            if not TURNSTILE_TZ:
+                tz = detect_timezone_by_ip(ip)
+                if tz:
+                    TURNSTILE_TZ = tz
+                    print(f"🕒 浏览器时区对齐出口IP: {tz}")
         except Exception as e:
             print(f"⚠️ 获取出口 IP 失败: {e}")
 
@@ -1721,7 +1742,7 @@ def main():
                 if not handle_login_turnstile(sb):
                     print("🔄 重新加载登录页再试一次(排除首次加载慢/脚本加载失败)...")
                     open_login_form(sb, PROXY_URL if IS_PROXY else "")
-                    if not handle_login_turnstile(sb, wait_timeout=25):
+                    if not handle_login_turnstile(sb, wait_timeout=35):
                         print("❌ 登录界面 Turnstile 仍未就绪，跳过提交(前端会拦截登录)")
                         try:
                             sb.save_screenshot("turnstile_failed.png")

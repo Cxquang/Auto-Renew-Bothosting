@@ -14,6 +14,9 @@ jobs:
       # 只用于最后提交续期请求; 登录和 Turnstile 由直连浏览器完成(住宅代理下 Turnstile 加载不出来)
       # 粘性会话建议 >= 30 分钟
       RESIDENTIAL_PROXY: ${{ secrets.RESIDENTIAL_PROXY }}
+      # 是否让浏览器(登录+Turnstile)也走住宅代理: Cloudflare 会拦机房IP(Turnstile 反复重载不过);
+      # 若住宅代理下 Turnstile 加载不出来, 改成 "false" 可回退为浏览器直连
+      BROWSER_VIA_RESIDENTIAL: "true"
     permissions:
       actions: write
       contents: read
@@ -37,7 +40,13 @@ jobs:
         if: env.RESIDENTIAL_PROXY != ''
         run: |
           echo "SUBMIT_PROXY=$RESIDENTIAL_PROXY" >> "$GITHUB_ENV"
-          echo "✅ 已配置住宅代理: 浏览器直连登录, 仅续期提交走住宅代理"
+          if [ "$BROWSER_VIA_RESIDENTIAL" = "true" ]; then
+            echo "IS_PROXY=true" >> "$GITHUB_ENV"
+            echo "PROXY_SERVER=$RESIDENTIAL_PROXY" >> "$GITHUB_ENV"
+            echo "✅ 已配置住宅代理: 浏览器(登录+Turnstile)与续期提交均走住宅代理"
+          else
+            echo "✅ 已配置住宅代理: 浏览器直连登录, 仅续期提交走住宅代理"
+          fi
 
       - name: ⚙ 设置代理 (sing-box)
         if: env.RESIDENTIAL_PROXY == ''
