@@ -30,7 +30,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
-          pip install seleniumbase requests curl_cffi
+          pip install seleniumbase requests curl_cffi pyautogui
           seleniumbase install chromedriver
 
       - name: 🌐 启用外部住宅代理 (可选)
@@ -69,6 +69,7 @@ jobs:
           path: |
             renew_run.log
             renew_debug_*
+            turnstile_*.png
           if-no-files-found: ignore
           retention-days: 7
 
